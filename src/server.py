@@ -21,21 +21,14 @@ from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from .core.connection_manager import connection_manager
 from .handlers.websocket_handler import websocket_handler
+from .core.sse_bridge import sse_bridge_manager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 logger = get_logger()
 
 
 async def validate_token_and_get_agent_id(websocket: WebSocket) -> str:
-    """
-    验证token并获取agentId的公共方法
-
-    Args:
-        websocket: WebSocket连接对象
-
-    Returns:
-        str: 验证成功返回agentId，失败返回None
-    """
+    """验证token并获取agentId"""
     token = websocket.query_params.get("token")
     if not token:
         logger.error("缺少token参数")
@@ -44,7 +37,7 @@ async def validate_token_and_get_agent_id(websocket: WebSocket) -> str:
 
     data = decrypt(config.get("server", "key", ""), token)
     if not data:
-        logger.error(f"token解密失败: {token}")
+        logger.error(f"token解密失败")
         await websocket.close(code=1008, reason="token解密失败")
         return None
 
@@ -65,32 +58,26 @@ async def validate_token_and_get_agent_id(websocket: WebSocket) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
-    # 启动时
     logger.info("MCP Endpoint Server 正在启动...")
-    logger.info(f"=====下面的地址分别是智控台/多模块MCP接入点地址====")
     local_ip = get_local_ip()
-    logger.info(
-        f"智控台MCP参数配置: http://{local_ip}:{config.getint('server', 'port', 8004)}/mcp_endpoint/health?key={config.get('server', 'key', '')}"
-    )
-    encrypted_token = encrypt(
-        config.get("server", "key", ""), '{"agentId":"single_module"}'
-    )
+    port = config.getint("server", "port", 8004)
+    key = config.get("server", "key", "")
+    # 不在日志中暴露 key，只显示前8位
+    masked_key = key[:8] + "****" if len(key) > 8 else "****"
+    logger.info(f"智控台MCP参数配置: http://{local_ip}:{port}/mcp_endpoint/health?key={masked_key}")
+    encrypted_token = encrypt(key, '{"agentId":"single_module"}')
     token = quote(encrypted_token)
-    logger.info(
-        f"单模块部署MCP接入点: ws://{local_ip}:{config.getint('server', 'port', 8004)}/mcp_endpoint/mcp/?token={token}"
-    )
-    logger.info(
-        f"多模块部署MCP接入点: ws://{local_ip}:{config.getint('server', 'port', 8004)}/mcp_endpoint/mcp/?token={token}"
-    )
-    logger.info(
-        "=====请根据具体部署选择使用，请勿泄露给任何人======",
-    )
+    logger.info(f"单模块MCP接入点: ws://{local_ip}:{port}/mcp_endpoint/mcp/?token={token}")
+    logger.info("请根据具体部署选择使用，请勿泄露给任何人")
+
+    await sse_bridge_manager.start_all()
+
     yield
-    # 关闭时
+
+    await sse_bridge_manager.stop_all()
     logger.info("MCP Endpoint Server 已关闭")
 
 
-# 创建FastAPI应用
 app = FastAPI(
     title="MCP Endpoint Server",
     description="高效的WebSocket中转服务器",
@@ -98,7 +85,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 配置CORS
 if config.getboolean("security", "enable_cors", True):
     app.add_middleware(
         CORSMiddleware,
@@ -111,13 +97,11 @@ if config.getboolean("security", "enable_cors", True):
 
 @app.get("/")
 async def redirect_root():
-    """根路径重定向到 /mcp_endpoint/"""
     return RedirectResponse(url="/mcp_endpoint/")
 
 
 @app.get("/mcp_endpoint/")
 async def root():
-    """根路径"""
     response = JSONRPCProtocol.create_success_response(
         result={
             "message": "MCP Endpoint Server",
@@ -130,8 +114,7 @@ async def root():
 
 @app.get("/mcp_endpoint/health")
 async def health_check(key: str = None, agentid: str = None):
-    """健康检查"""
-    # 验证key参数
+    """健康检查接口"""
     expected_key = config.get("server", "key", "")
     if not key or key != expected_key:
         response = JSONRPCProtocol.create_error_response(
@@ -157,19 +140,13 @@ async def health_check(key: str = None, agentid: str = None):
 async def websocket_tool_endpoint(websocket: WebSocket):
     """MCP服务器端WebSocket端点"""
     await websocket.accept()
-
-    # 获取agentId参数
     agent_id = await validate_token_and_get_agent_id(websocket)
     if not agent_id:
         return
-
     mcp_connection_uuid = None
     try:
-        # 注册连接
         mcp_connection_uuid = await connection_manager.register_mcp_server_connection(agent_id, websocket)
         logger.info(f"MCP服务器连接已建立: {agent_id} (UUID: {mcp_connection_uuid})")
-
-        # 处理消息
         while True:
             try:
                 message = await websocket.receive_text()
@@ -179,7 +156,6 @@ async def websocket_tool_endpoint(websocket: WebSocket):
             except Exception as e:
                 logger.error(f"处理MCP服务器消息时发生错误: {e}")
                 break
-
     except Exception as e:
         logger.error(f"处理MCP服务器连接时发生错误: {e}")
     finally:
@@ -192,32 +168,21 @@ async def websocket_tool_endpoint(websocket: WebSocket):
 async def websocket_robot_endpoint(websocket: WebSocket):
     """小智端WebSocket端点"""
     await websocket.accept()
-
-    # 获取agentId参数
     agent_id = await validate_token_and_get_agent_id(websocket)
     if not agent_id:
         return
-
     try:
-        # 注册连接并获取UUID
-        connection_uuid = await connection_manager.register_robot_connection(
-            agent_id, websocket
-        )
+        connection_uuid = await connection_manager.register_robot_connection(agent_id, websocket)
         logger.info(f"小智端连接已建立: {agent_id} (UUID: {connection_uuid})")
-
-        # 处理消息
         while True:
             try:
                 message = await websocket.receive_text()
-                await websocket_handler._handle_robot_message(
-                    agent_id, message, connection_uuid
-                )
+                await websocket_handler._handle_robot_message(agent_id, message, connection_uuid)
             except WebSocketDisconnect:
                 break
             except Exception as e:
                 logger.error(f"处理小智端消息时发生错误: {e}")
                 break
-
     except Exception as e:
         logger.error(f"处理小智端连接时发生错误: {e}")
     finally:
@@ -226,30 +191,20 @@ async def websocket_robot_endpoint(websocket: WebSocket):
 
 
 def signal_handler(signum, frame):
-    """信号处理器"""
     logger.info(f"收到信号 {signum}，正在关闭服务器...")
     sys.exit(0)
 
 
 def main():
     """主函数"""
-    # 设置uvicorn日志拦截
     from .utils.logger import logger_manager
-
     logger_manager.setup_uvicorn_logging()
-
-    # 注册信号处理器
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
-
-    # 获取配置
     host = config.get("server", "host", "127.0.0.1")
     port = config.getint("server", "port", 8004)
     debug = config.getboolean("server", "debug", False)
-
     logger.info(f"启动MCP Endpoint Server: {host}:{port}")
-
-    # 启动服务器
     uvicorn.run(
         "src.server:app",
         host=host,
@@ -257,8 +212,8 @@ def main():
         reload=debug,
         log_level=config.get("server", "log_level", "INFO").lower(),
         access_log=False,
-        log_config=None,  # 禁用uvicorn默认日志配置
-        use_colors=True,  # 启用颜色支持
+        log_config=None,
+        use_colors=True,
     )
 
 

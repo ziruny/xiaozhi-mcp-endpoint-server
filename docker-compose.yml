@@ -4,11 +4,11 @@ version: '3'
 services:
   # MCP 接入点服务
   mcp-endpoint-server:
-    image: ghcr.nju.edu.cn/xinnan-tech/mcp-endpoint-server:latest
+    build: .
     container_name: mcp-endpoint-server
     restart: always
     networks:
-      - default
+      - xiaozhi-mcp-net
     ports:
       - "8004:8004"
     security_opt:
@@ -19,4 +19,5 @@ services:
       # 配置文件目录
       - ./data:/app/data
 networks:
-  default:
+  xiaozhi-mcp-net:
+    external: true
